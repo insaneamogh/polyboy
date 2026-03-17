@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.pyo
+venv/
+.env
+.poly_creds.json
+models/
+*.joblib
+polybot.log
+prediction-market-analysis/
+data/
+*.parquet
