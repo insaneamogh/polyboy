@@ -47,6 +47,7 @@ class BaseStrategy(ABC):
         """
         Process a signal: size it, check risk, execute.
         Returns True if order was placed.
+        Emits Telegram fill alert and pushes to bot_state signals_buffer on success.
         """
         if is_halted():
             log.warning("[%s] Trading halted, skipping signal: %s", self.name, signal)
@@ -79,7 +80,34 @@ class BaseStrategy(ABC):
             return False
 
         # Execute
-        return await self._execute_signal(signal, sizing.position_usdc)
+        success = await self._execute_signal(signal, sizing.position_usdc)
+
+        if success:
+            # Push signal to UI feed
+            try:
+                from ui.backend.state import bot_state
+                bot_state.signals_buffer.append(signal)
+            except Exception:
+                pass
+
+            # Telegram fill alert (fire-and-forget, don't await to avoid blocking)
+            asyncio.create_task(self._send_fill_alert(signal, sizing.position_usdc))
+
+        return success
+
+    async def _send_fill_alert(self, signal: SignalResult, size_usdc: float):
+        """Send Telegram notification after a fill."""
+        try:
+            from monitoring.alerts import alert_fill
+            await alert_fill(
+                market_id=signal.market_id,
+                direction=signal.direction,
+                price=signal.market_price,
+                size_usdc=size_usdc,
+                strategy=signal.strategy,
+            )
+        except Exception as exc:
+            log.debug("fill alert failed: %s", exc)
 
     async def _execute_signal(self, signal: SignalResult, size_usdc: float) -> bool:
         """Default: TAKER market order. Override in subclass for MAKER behavior."""

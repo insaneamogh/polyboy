@@ -40,17 +40,22 @@ class BinanceREST:
             "secret": BINANCE_SECRET,
             "enableRateLimit": True,
         }
+        futures_params = {
+            "apiKey": BINANCE_API_KEY,
+            "secret": BINANCE_SECRET,
+            "enableRateLimit": True,
+        }
         if BINANCE_TESTNET:
-            params["options"] = {"defaultType": "future"}
-            self._exchange = ccxt.binanceusdm(params)
+            # Testnet: use binanceusdm sandbox for both spot-like queries and futures
+            self._exchange = ccxt.binanceusdm({**params, "options": {"defaultType": "future"}})
             self._exchange.set_sandbox_mode(True)
+            # Separate testnet futures client for hedging
+            self._futures = ccxt.binanceusdm(futures_params)
+            self._futures.set_sandbox_mode(True)
+            log.info("Binance running in TESTNET mode (sandbox)")
         else:
             self._exchange = ccxt.binance(params)
-            self._futures = ccxt.binanceusdm({
-                "apiKey": BINANCE_API_KEY,
-                "secret": BINANCE_SECRET,
-                "enableRateLimit": True,
-            })
+            self._futures = ccxt.binanceusdm(futures_params)
 
         log.info("Binance REST client initialized (testnet=%s)", BINANCE_TESTNET)
 

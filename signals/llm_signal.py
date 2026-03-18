@@ -3,7 +3,7 @@ LLM-based market assessment signal using Claude.
 
 Workflow:
 1. Fetch top N markets by volume
-2. For each market, search for recent relevant news
+2. For each market, fetch recent news via Serper Google Search API
 3. Send to claude-sonnet-4-6 with calibrated prompt
 4. Parse {probability, confidence, rationale}
 5. Compute edge vs current market price
@@ -20,6 +20,7 @@ import re
 from typing import Optional
 
 import anthropic
+import httpx
 
 from data.polymarket.gamma import Market
 from signals.base import SignalResult
@@ -30,11 +31,14 @@ from config.settings import (
     LLM_MIN_CONFIDENCE,
     LLM_MIN_EDGE,
     LLM_BATCH_SIZE,
+    SERPER_API_KEY,
+    NEWS_SEARCH_ENABLED,
+    NEWS_SNIPPETS_PER_MARKET,
 )
 
 log = logging.getLogger(__name__)
 
-_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+_client = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
 
 _SYSTEM_PROMPT = """You are a calibrated prediction market analyst. Your job is to estimate the TRUE probability that a given event will resolve YES, given all available information.
 
@@ -69,56 +73,94 @@ Estimate the TRUE probability this resolves YES. Consider whether the current ma
 
 async def _search_news(question: str) -> str:
     """
-    Simple news context fetch.
-    Uses the Gamma market description + web search if available.
-    Returns a short text summary of relevant recent events.
+    Fetch recent news context via Serper Google Search API.
+    Returns newline-joined snippets, or "" if not configured / call fails.
     """
-    # In production this would call a news API (Perplexity, Serper, etc.)
-    # For now returns empty string — the LLM uses its training knowledge
-    return ""
+    if not NEWS_SEARCH_ENABLED or not SERPER_API_KEY:
+        return ""
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
+                json={"q": question, "num": NEWS_SNIPPETS_PER_MARKET, "gl": "us", "hl": "en"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        snippets: list[str] = []
+
+        # Top news results (most relevant for recent events)
+        for item in data.get("news", [])[:3]:
+            title = item.get("title", "")
+            snippet = item.get("snippet", "")
+            if snippet:
+                snippets.append(f"[NEWS] {title}: {snippet}")
+
+        # Organic search results
+        for result in data.get("organic", []):
+            if len(snippets) >= NEWS_SNIPPETS_PER_MARKET:
+                break
+            title = result.get("title", "")
+            snippet = result.get("snippet", "")
+            if snippet:
+                snippets.append(f"{title}: {snippet}")
+
+        log.debug("Serper: %d snippets for '%s'", len(snippets), question[:40])
+        return "\n".join(snippets[:NEWS_SNIPPETS_PER_MARKET])
+
+    except Exception as exc:
+        log.debug("News search failed for '%s': %s", question[:40], exc)
+        return ""
 
 
 async def assess_market(market: Market) -> Optional[SignalResult]:
     """
-    Assess a single market using Claude. Returns SignalResult or None.
+    Assess a single market using Claude with optional Serper news context.
+    Retries Anthropic calls up to 3x with exponential backoff.
     """
+    from utils.retry import retry_async
+
     news = await _search_news(market.question)
     prompt = _build_prompt(market, news)
 
-    try:
-        response = _client.messages.create(
+    async def _call_claude() -> dict:
+        response = await _client.messages.create(
             model=LLM_MODEL_FAST,
             max_tokens=LLM_MAX_TOKENS,
             system=_SYSTEM_PROMPT,
             messages=[{"role": "user", "content": prompt}],
         )
         text = response.content[0].text.strip()
-
-        # Parse JSON robustly
         json_match = re.search(r'\{[^{}]+\}', text, re.DOTALL)
         if not json_match:
-            log.warning("LLM returned non-JSON for market %s: %s", market.id[:8], text[:100])
-            return None
+            raise ValueError(f"LLM returned non-JSON: {text[:100]}")
+        return json.loads(json_match.group())
 
-        data = json.loads(json_match.group())
+    data = await retry_async(
+        _call_claude,
+        max_attempts=3,
+        initial_delay=2.0,
+        exceptions=(anthropic.APIError, anthropic.RateLimitError, ValueError, json.JSONDecodeError),
+        label=f"llm:{market.id[:8]}",
+    )
+
+    if data is None:
+        return None
+
+    try:
         prob = float(data["probability"])
         conf = float(data["confidence"])
         rationale = str(data.get("rationale", ""))
-
-        # Clamp
-        prob = max(0.01, min(0.99, prob))
-        conf = max(0.10, min(0.95, conf))
-
-    except (json.JSONDecodeError, KeyError, ValueError) as e:
-        log.warning("LLM parse error for market %s: %s", market.id[:8], e)
+    except (KeyError, ValueError) as exc:
+        log.warning("LLM parse error for market %s: %s", market.id[:8], exc)
         return None
-    except anthropic.APIError as e:
-        log.error("Anthropic API error: %s", e)
-        return None
+
+    prob = max(0.01, min(0.99, prob))
+    conf = max(0.10, min(0.95, conf))
 
     edge = prob - market.yes_price
-
-    # Filter: need meaningful edge AND sufficient confidence
     if abs(edge) < LLM_MIN_EDGE or conf < LLM_MIN_CONFIDENCE:
         return None
 
@@ -128,9 +170,10 @@ async def assess_market(market: Market) -> Optional[SignalResult]:
     effective_model_prob = prob if direction == "YES" else (1 - prob)
     effective_edge = effective_model_prob - effective_price
 
+    news_tag = " [+news]" if news else ""
     log.info(
-        "LLM signal: %s → %s edge=%+.3f conf=%.2f | %s",
-        market.question[:50], direction, edge, conf, rationale[:60]
+        "LLM signal%s: %s -> %s edge=%+.3f conf=%.2f | %s",
+        news_tag, market.question[:50], direction, edge, conf, rationale[:60],
     )
 
     return SignalResult(
@@ -148,20 +191,18 @@ async def assess_market(market: Market) -> Optional[SignalResult]:
 
 async def scan_markets(markets: list[Market]) -> list[SignalResult]:
     """
-    Scan a list of markets concurrently in batches.
-    Returns all actionable signals sorted by edge * confidence.
+    Scan a list of markets in concurrent batches.
+    Returns actionable signals sorted by |edge| * confidence.
     """
-    signals = []
+    signals: list[SignalResult] = []
     for i in range(0, len(markets), LLM_BATCH_SIZE):
         batch = markets[i:i + LLM_BATCH_SIZE]
         results = await asyncio.gather(*[assess_market(m) for m in batch])
         for sig in results:
             if sig and sig.is_actionable:
                 signals.append(sig)
-        # Small pause between batches to respect rate limits
         if i + LLM_BATCH_SIZE < len(markets):
             await asyncio.sleep(1)
 
-    # Sort by expected utility: |edge| * confidence
     signals.sort(key=lambda s: abs(s.edge) * s.confidence, reverse=True)
     return signals

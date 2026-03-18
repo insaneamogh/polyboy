@@ -25,6 +25,7 @@ from config.settings import (
     BINANCE_SYMBOLS,
     BINANCE_SCAN_INTERVAL_SEC,
     BINANCE_RETURN_WINDOW_MIN,
+    BINANCE_HEDGE_FRACTION,
 )
 
 log = logging.getLogger(__name__)
@@ -87,13 +88,17 @@ class BinancePolyStrategy(BaseStrategy):
                 for mid, pos in list(self._tracker.positions.items()):
                     if pos.strategy != self.name:
                         continue
-                    # Exit when price has moved 80% toward target
+                    # Exit when price has moved 30% toward target
                     target = pos.entry_price * 1.30
                     if pos.current_price >= target:
                         log.info("[binance_poly] Target hit for %s", mid[:10])
                         self._poly.sell_market(mid, pos.token_id, pos.size_usdc, self.name)
-                        if pos.hedge_symbol:
-                            self._binance.close_futures_short(pos.hedge_symbol, pos.hedge_size)
+                        if pos.hedge_symbol and pos.hedge_size > 0:
+                            # Unwind the correct futures side
+                            if pos.hedge_side == "SHORT":
+                                self._binance.close_futures_short(pos.hedge_symbol, pos.hedge_size)
+                            else:
+                                self._binance.close_futures_long(pos.hedge_symbol, pos.hedge_size)
                         self._tracker.close_position(mid, pos.current_price, "target")
 
             except asyncio.CancelledError:
@@ -108,24 +113,25 @@ class BinancePolyStrategy(BaseStrategy):
         if not pos:
             return
 
-        # Hedge notional = 30% of position size (partial delta hedge for binary)
-        hedge_notional = pos.size_usdc * 0.30
+        # Hedge notional = BINANCE_HEDGE_FRACTION of position size (partial delta hedge for binary)
+        hedge_notional = pos.size_usdc * BINANCE_HEDGE_FRACTION
         qty = hedge_notional / spot_price
 
         if qty < 0.001:
             return
 
-        # If we bought YES on "BTC above X" → short BTC futures to hedge
-        # If we bought NO on "BTC above X" → long BTC futures to hedge
+        # Delta-neutral futures hedge:
+        # YES position (BTC above X): we profit if BTC goes up → short futures to neutralize
+        # NO position  (BTC above X): we profit if BTC goes down → long futures to neutralize
         if signal.direction == "YES":
-            self._binance.short_futures(symbol, qty, leverage=1)
-            pos.hedge_symbol = symbol
-            pos.hedge_size = qty
+            result = self._binance.short_futures(symbol, qty, leverage=1)
             pos.hedge_side = "SHORT"
         else:
-            self._binance.buy_spot(symbol, qty)
+            result = self._binance.long_futures(symbol, qty, leverage=1)
+            pos.hedge_side = "LONG"
+
+        if result:
             pos.hedge_symbol = symbol
             pos.hedge_size = qty
-            pos.hedge_side = "LONG"
 
         log.info("[binance_poly] Hedge: %s %s %.6f (notional=$%.2f)", pos.hedge_side, symbol, qty, hedge_notional)

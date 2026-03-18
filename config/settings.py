@@ -31,6 +31,14 @@ BINANCE_SYMBOLS = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"]
 
 # ─── Anthropic ────────────────────────────────────────────────────────────────
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+
+# ─── News search (LLM context enrichment) ─────────────────────────────────────
+# Serper.dev Google Search API — 2,500 free queries/month
+# Sign up at https://serper.dev and add SERPER_API_KEY to .env
+SERPER_API_KEY = os.getenv("SERPER_API_KEY", "")
+NEWS_SEARCH_ENABLED = bool(os.getenv("SERPER_API_KEY", ""))
+NEWS_SNIPPETS_PER_MARKET = 5      # top-N search result snippets to feed the LLM
+
 LLM_MODEL_FAST = "claude-sonnet-4-6"       # fast signal scanning
 LLM_MODEL_DEEP = "claude-opus-4-6"         # deep analysis (use sparingly)
 LLM_MAX_TOKENS = 512
@@ -73,6 +81,7 @@ LONGSHOT_MIN_VOLUME = 500           # min 24h volume in USDC
 LONGSHOT_MIN_MISPRICING = 0.005     # |M(p,t)| absolute floor; also requires 15% relative mispricing
 LONGSHOT_SCAN_INTERVAL_SEC = 300    # every 5 min
 LONGSHOT_ORDER_TIMEOUT_SEC = 1800   # cancel unfilled orders after 30 min
+LONGSHOT_MIN_DAYS_TO_EXPIRY = 1.0   # skip markets expiring in < 1 day
 
 # ─── Arbitrage Strategy ───────────────────────────────────────────────────────
 ARB_MIN_GAP = 0.015                 # minimum arb gap to be profitable after gas
@@ -91,11 +100,13 @@ BINANCE_RETURN_WINDOW_MIN = 30      # rolling window for return calculation
 BINANCE_MOVE_THRESHOLD = 0.03       # 3% move triggers signal check
 BINANCE_LAG_THRESHOLD = 0.02        # Polymarket must lag by 2%+ to trade
 BINANCE_SCAN_INTERVAL_SEC = 60      # check every 1 min
+BINANCE_HEDGE_FRACTION = 0.30       # fraction of position notional to hedge
 
 # ─── Order Flow (OFI) ────────────────────────────────────────────────────────
 OFI_DEPTH_LEVELS = 5                # use top-5 bid/ask levels
 OFI_BULLISH_THRESHOLD = 0.65        # OFI > 0.65 → bullish
 OFI_BEARISH_THRESHOLD = -0.65       # OFI < -0.65 → bearish
+OFI_SKIP_THRESHOLD = 0.75           # OFI this strong AGAINST our direction → skip
 
 # ─── Monitoring ───────────────────────────────────────────────────────────────
 DASHBOARD_REFRESH_SEC = 5

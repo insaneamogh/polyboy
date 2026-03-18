@@ -13,3 +13,4 @@ data/
 # Frontend
 ui/frontend/node_modules/
 ui/frontend/.vite/
+polyboy/
