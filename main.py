@@ -121,6 +121,24 @@ async def main():
 
     dashboard = Dashboard(tracker, get_portfolio)
 
+    # ── Wire UI shared state ──────────────────────────────────────────────────
+    from ui.backend.state import bot_state
+    from ui.backend.server import start_ui_server
+    from ui.backend.ws import ConnectionManager, broadcast_loop, equity_recorder
+
+    bot_state.tracker = tracker
+    bot_state.strategies = {
+        "longshot_fade": longshot,
+        "llm_trader":    llm_trader,
+        "arb_trader":    arb,
+        "binance_poly":  binance_poly,
+    }
+    bot_state.get_portfolio = get_portfolio
+
+    # Pre-register strategy tasks so toggle works from the UI
+    ws_manager = ConnectionManager()
+    log.info("UI server will start at http://0.0.0.0:8080")
+
     # ── Wire up orderbook stream to OFI signals ───────────────────────────────
     from signals.order_flow import ofi_signal
 
@@ -183,19 +201,35 @@ async def main():
         loop.add_signal_handler(sig, _handle_signal)
 
     # ── Launch all coroutines ─────────────────────────────────────────────────
+    t_longshot   = asyncio.create_task(longshot.run(),      name="longshot_fade")
+    t_llm        = asyncio.create_task(llm_trader.run(),    name="llm_trader")
+    t_arb        = asyncio.create_task(arb.run(),           name="arb_trader")
+    t_bpoly      = asyncio.create_task(binance_poly.run(),  name="binance_poly")
+
+    # Register strategy tasks so the UI Controls page can stop/start them
+    bot_state._strategy_tasks = {
+        "longshot_fade": t_longshot,
+        "llm_trader":    t_llm,
+        "arb_trader":    t_arb,
+        "binance_poly":  t_bpoly,
+    }
+
     tasks = [
-        asyncio.create_task(longshot.run(),      name="longshot_fade"),
-        asyncio.create_task(llm_trader.run(),    name="llm_trader"),
-        asyncio.create_task(arb.run(),           name="arb_trader"),
-        asyncio.create_task(binance_poly.run(),  name="binance_poly"),
-        asyncio.create_task(portfolio_monitor(), name="portfolio_monitor"),
-        asyncio.create_task(daily_summary_loop(), name="daily_summary"),
-        asyncio.create_task(poly_stream.start(), name="poly_stream"),
-        asyncio.create_task(binance_stream.start(), name="binance_stream"),
-        asyncio.create_task(dashboard.run(),     name="dashboard"),
+        t_longshot,
+        t_llm,
+        t_arb,
+        t_bpoly,
+        asyncio.create_task(portfolio_monitor(),               name="portfolio_monitor"),
+        asyncio.create_task(daily_summary_loop(),              name="daily_summary"),
+        asyncio.create_task(poly_stream.start(),               name="poly_stream"),
+        asyncio.create_task(binance_stream.start(),            name="binance_stream"),
+        asyncio.create_task(dashboard.run(),                   name="dashboard"),
+        asyncio.create_task(equity_recorder(bot_state),        name="equity_recorder"),
+        asyncio.create_task(broadcast_loop(bot_state, ws_manager), name="ws_broadcast"),
+        asyncio.create_task(start_ui_server(bot_state, ws_manager), name="ui_server"),
     ]
 
-    log.info("All %d tasks launched. Bot running.", len(tasks))
+    log.info("All %d tasks launched. Bot running. UI: http://localhost:8080", len(tasks))
 
     # Wait for shutdown signal
     await shutdown_event.wait()

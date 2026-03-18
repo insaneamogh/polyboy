@@ -10,3 +10,6 @@ polybot.log
 prediction-market-analysis/
 data/
 *.parquet
+# Frontend
+ui/frontend/node_modules/
+ui/frontend/.vite/
